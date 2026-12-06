@@ -216,7 +216,9 @@ class EnergiFynClient:
             if resp.status == 401:
                 raise AuthError("API token rejected")
             resp.raise_for_status()
-            return await resp.json()
+            if resp.status == 204 or resp.content_length == 0:
+                return None
+            return await resp.json(content_type=None)
 
     @staticmethod
     def meter_id(meter: dict[str, Any]) -> str:
@@ -224,10 +226,10 @@ class EnergiFynClient:
         return f"{meter['number']}-{meter['installationId']}"
 
     async def estates(self, customer_id: str) -> list[dict[str, Any]]:
-        return await self._api("GET", f"/customers/{customer_id}/estate")
+        return await self._api("GET", f"/customers/{customer_id}/estate") or []
 
     async def products(self, customer_id: str) -> list[dict[str, Any]]:
-        return await self._api("GET", f"/customers/{customer_id}/products")
+        return await self._api("GET", f"/customers/{customer_id}/products") or []
 
     async def consumption(
         self,
@@ -245,9 +247,11 @@ class EnergiFynClient:
             "aggregateFactor": "Hourly" if hourly else "Daily",
             "displayType": "Daily" if hourly else "Monthly",
         }
-        return await self._api(
+        resp = await self._api(
             "POST",
             f"/customers/{customer_id}/estates/{estate_id}/meters/{meter_number}"
             "/consumption/detail",
             json=body,
         )
+        # 204 No Content: nothing published for the period yet.
+        return resp or {"consumptionValues": []}

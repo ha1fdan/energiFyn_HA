@@ -183,7 +183,7 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         days = [
             v
             for resp in (prev, month)
-            for v in resp["consumptionValues"]
+            for v in resp.get("consumptionValues") or []
             if v["meassurements"]
         ]
         if days:
@@ -362,7 +362,7 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
             raise
         rows = []
         seen: set[datetime] = set()
-        for entry in resp["consumptionValues"]:
+        for entry in resp.get("consumptionValues") or []:
             if not entry["meassurements"]:
                 continue
             start = dt_util.as_utc(
