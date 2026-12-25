@@ -95,6 +95,23 @@
       },
       "electric_cars": {
         "name": "Electric cars"
+      },
+      "price": {
+        "name": "Electricity price"
+      },
+      "device_cost": {
+        "name": "Electricity cost"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Energi Fyn options",
+        "description": "Choose energy sensors, like smart plugs, to price with your hourly Energi Fyn price (incl. fees and VAT). Each gets a running cost sensor in DKK.",
+        "data": {
+          "cost_entities": "Energy sensors to price"
+        }
       }
     }
   }

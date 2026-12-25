@@ -255,3 +255,25 @@ class EnergiFynClient:
         )
         # 204 No Content: nothing published for the period yet.
         return resp or {"consumptionValues": []}
+
+    async def prices(
+        self,
+        customer_id: str,
+        estate_id: int | str,
+        installation_id: str,
+        day: datetime,
+        forecast: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Hourly price for this installation's agreement, incl. fees and VAT, in øre.
+
+        Starts at local midnight of `day`. Published prices cover today and (after
+        ~13:00) tomorrow; with `forecast` the list continues as a forecast for a week.
+        """
+        path = (
+            f"/customers/{customer_id}/estate/{estate_id}/installations/"
+            f"{installation_id}/marketandfeeprices"
+            f"?includeForecast={'true' if forecast else 'false'}"
+        )
+        # The app sends local midnight with a literal "Z"; the server reads it as local.
+        body = {"date": day.strftime("%Y-%m-%dT00:00:00.000Z")}
+        return await self._api("POST", path, json=body) or []

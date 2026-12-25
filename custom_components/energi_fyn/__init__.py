@@ -30,7 +30,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnergiFynConfigEntry) ->
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(entry.add_update_listener(_options_updated))
     return True
+
+
+async def _options_updated(hass: HomeAssistant, entry: EnergiFynConfigEntry) -> None:
+    """Rebuild the cost sensors when the priced energy sensors change.
+
+    The refresh token is also saved with async_update_entry; only reload when the
+    options differ from what the sensors were built with."""
+    if entry.options != entry.runtime_data.options:
+        await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: EnergiFynConfigEntry) -> bool:

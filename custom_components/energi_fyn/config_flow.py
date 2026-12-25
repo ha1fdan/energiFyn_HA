@@ -7,12 +7,20 @@ from typing import Any
 
 import aiohttp
 import voluptuous as vol
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import callback
+from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import AuthError, EnergiFynClient, EnergiFynError
-from .const import CONF_CUSTOMER_ID, CONF_REFRESH_TOKEN, DOMAIN
+from .const import CONF_COST_ENTITIES, CONF_CUSTOMER_ID, CONF_REFRESH_TOKEN, DOMAIN
 
 
 class EnergiFynConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -21,6 +29,11 @@ class EnergiFynConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     _reauth_username: str | None = None
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return EnergiFynOptionsFlow()
 
     async def _login(self, username: str, password: str) -> tuple[str, str]:
         client = EnergiFynClient(async_get_clientsession(self.hass))
@@ -96,4 +109,31 @@ class EnergiFynConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="reauth_confirm",
             data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
             errors=errors,
+        )
+
+
+class EnergiFynOptionsFlow(OptionsFlow):
+    """Pick energy sensors (smart plugs etc.) to price with the hourly tariff."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Optional(
+                        CONF_COST_ENTITIES,
+                        default=self.config_entry.options.get(CONF_COST_ENTITIES, []),
+                    ): selector.EntitySelector(
+                        selector.EntitySelectorConfig(
+                            domain="sensor",
+                            device_class=SensorDeviceClass.ENERGY,
+                            multiple=True,
+                        )
+                    )
+                }
+            ),
         )

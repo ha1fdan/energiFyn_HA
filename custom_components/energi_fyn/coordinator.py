@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -50,6 +50,68 @@ class Meter:
     name: str
 
 
+@dataclass(frozen=True)
+class PricePoint:
+    """One hour of the electricity price, DKK per kWh incl. fees and VAT."""
+
+    start: datetime  # aware, UTC
+    total: float
+    spot: float
+    fees: float
+    level: str | None  # Low / Mid / High, relative to the day
+    confidence: str | None  # Actual for published prices, else High/Medium/Low
+
+    @property
+    def is_forecast(self) -> bool:
+        return self.confidence not in (None, "Actual")
+
+
+def _parse_price(row: dict) -> PricePoint | None:
+    """Convert one marketandfeeprices row (øre) to DKK. Sum the 2-decimal elements
+    rather than trusting the whole-øre totalPrice."""
+    if row.get("dateTimeOffset"):
+        start = datetime.fromisoformat(row["dateTimeOffset"])
+    elif row.get("dateTime"):
+        start = datetime.fromisoformat(row["dateTime"]).replace(tzinfo=DK)
+    else:
+        return None
+
+    def part(key: str) -> float | None:
+        block = row.get(key) or {}
+        elements = [
+            e["price"]
+            for e in block.get("elements") or []
+            if e.get("price") is not None
+        ]
+        if elements:
+            return sum(elements)
+        return block.get("totalPrice")
+
+    spot, fees = part("marketPrice"), part("feesPrice")
+    if spot is None or fees is None:
+        if row.get("totalPrice") is None:
+            return None
+        total = float(row["totalPrice"])
+        spot = spot if spot is not None else total - (fees or 0)
+        fees = fees if fees is not None else total - spot
+    return PricePoint(
+        start=dt_util.as_utc(start),
+        total=round((spot + fees) / 100, 4),
+        spot=round(spot / 100, 4),
+        fees=round(fees / 100, 4),
+        level=row.get("priceLevelIndicator"),
+        confidence=row.get("confidence"),
+    )
+
+
+def price_at(prices: list[PricePoint], when: datetime) -> PricePoint | None:
+    """The price for the hour containing `when`."""
+    for p in prices:
+        if p.start <= when < p.start + timedelta(hours=1):
+            return p
+    return None
+
+
 @dataclass
 class MeterData:
     """Everything published for one meter. Missing values stay None."""
@@ -90,6 +152,8 @@ class MeterData:
     residents: int | None = None
     heating: str | None = None
     electric_cars: int | None = None
+    # hourly price from today's midnight, published then forecast
+    prices: list[PricePoint] = field(default_factory=list)
 
 
 def _benchmark_pct(period: dict | None) -> float | None:
@@ -118,6 +182,8 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         self.client = client
         self.customer_id: str = entry.data[CONF_CUSTOMER_ID]
         self.meters: list[Meter] = []
+        # Options the sensors were built with; a token save must not trigger a reload.
+        self.options = dict(entry.options)
 
     async def _async_setup(self) -> None:
         try:
@@ -160,6 +226,7 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
     ) -> MeterData:
         hourly = await self._import_statistics(meter)
         data = MeterData()
+        data.prices = await self._prices(meter)
         self._fill_estate(data, meter, estate)
         self._fill_product(data, meter, products)
 
@@ -199,6 +266,25 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
             data.week_cost = round(sum(v["price"] for v in week), 2)
             await self._fill_peak(data, meter, hourly)
         return data
+
+    async def _prices(self, meter: Meter) -> list[PricePoint]:
+        """Today onwards. A failed price call keeps the last list instead of failing
+        the whole update: consumption still matters when prices are down."""
+        today = datetime.now(DK).replace(hour=0, minute=0, second=0, microsecond=0)
+        try:
+            rows = await self.client.prices(
+                self.customer_id,
+                meter.estate_id,
+                meter.api_id.split("-", 1)[1],
+                today,
+            )
+        except aiohttp.ClientResponseError as err:
+            _LOGGER.warning("Could not fetch prices for %s: %s", meter.api_id, err)
+            old = (self.data or {}).get(meter.slug)
+            return old.prices if old else []
+        prices = [p for p in map(_parse_price, rows) if p]
+        prices.sort(key=lambda p: p.start)
+        return prices
 
     async def _month(self, meter: Meter, start: datetime, end: datetime) -> dict:
         return await self.client.consumption(

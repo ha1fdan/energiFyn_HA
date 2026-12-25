@@ -22,3 +22,14 @@
   `{startDate, endDate, aggregateFactor: Hourly|Daily, displayType: Daily|Monthly}`
   → `period{consumption, price, ...}`, `consumptionValues[]{date, meassurements[{kWh}], price, isEstimatedMeassurement}`.
   Dates are local Danish time without offset. Today → HTTP 500 "Consumption could not be found".
+- `POST /customers/{cid}/estate/{estateId}/installations/{installationId}/marketandfeeprices?includeForecast=true|false`
+  body `{"date": "YYYY-MM-DDT00:00:00.000Z"}` (local midnight with a literal `Z`, as the app sends it)
+  → hourly list from that midnight: `dateTimeOffset`, `marketPrice{elements[{price,name}],totalPrice}`,
+  `feesPrice{elements[{price,tarifArt,name}],totalPrice}`, `totalPrice`, `totalPricePowerFeeDeducted`,
+  `priceLevelIndicator` (Low/Mid/High), `isVatIncluded`, `confidence`. Prices are øre/kWh incl. VAT.
+  `confidence` is `Actual` for published hours (today, and tomorrow after ~13:00), then `High`/`Medium`/`Low`
+  for the forecast (market element named `Forecast DK1`). Without forecast: just the published day(s);
+  with forecast: 8 days (192 rows). The whole-øre `totalPrice` is rounded; sum the elements for precision.
+  Found in app 3.6.0 (Hermes bundle, `efAPI.consumptionprice.marketandfeeprices`); the app caches the
+  answer in AsyncStorage, so it rarely shows up in a capture.
+- `POST /area/{area}/marketprices?includeForecast=…` (same body) is the guest/logged-out spot price per area.

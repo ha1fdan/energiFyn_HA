@@ -116,7 +116,45 @@ def _fake_client(calls):
         return _day(start, skip_hours=(2,))  # a gap must not break the sum
 
     client.consumption = AsyncMock(side_effect=consumption)
+    client.prices = AsyncMock(side_effect=_prices)
     return client
+
+
+def _price_row(start: datetime, spot: float, confidence="Actual"):
+    """A marketandfeeprices row as the API sends it (øre, VAT included)."""
+    return {
+        "dateTimeOffset": start.isoformat(),
+        "dateTime": start.replace(tzinfo=None).isoformat(),
+        "marketPrice": {
+            "elements": [{"price": spot, "tarifArt": None, "name": "Nordpool West"}],
+            "totalPrice": round(spot),
+        },
+        "feesPrice": {
+            "elements": [
+                {"price": 8.75, "tarifArt": "EK-99", "name": "Handel"},
+                {"price": 25.0, "tarifArt": "NT-10", "name": "Nettarif"},
+            ],
+            "totalPrice": 34,
+        },
+        "totalPrice": round(spot + 33.75),
+        "priceLevelIndicator": "Mid",
+        "isVatIncluded": True,
+        "confidence": confidence,
+    }
+
+
+async def _prices(cust, estate, installation, day, forecast=True):
+    """Two published days (spot = 100 + hour of day), then a forecast day."""
+    assert installation == "9"
+    midnight = day.replace(tzinfo=DK) if day.tzinfo is None else day
+    return [
+        _price_row(
+            (midnight + timedelta(hours=h)).astimezone(DK),
+            100.0 + h % 24,
+            "Actual" if h < 48 else "Medium",
+        )
+        for h in range(72)
+    ]
 
 
 async def test_import_is_cumulative_and_idempotent(
@@ -214,7 +252,7 @@ async def test_full_setup_creates_sensors(
     reg = er.async_get(hass)
     entries = er.async_entries_for_config_entry(reg, entry.entry_id)
     by_key = {e.unique_id.split("_", 3)[-1]: e for e in entries}
-    assert len(entries) == 22
+    assert len(entries) == 23
     day = hass.states.get(by_key["day_consumption"].entity_id)
     assert day.state == "18.0" and day.attributes["date"]
     assert day.attributes["device_class"] == "energy"
@@ -223,3 +261,97 @@ async def test_full_setup_creates_sensors(
     # static home profile sensors exist but are disabled until the user opts in
     assert by_key["home_area"].disabled_by is not None
     assert hass.states.get(by_key["home_area"].entity_id) is None
+
+
+def test_parse_price_sums_elements():
+    from custom_components.energi_fyn.coordinator import _parse_price
+
+    start = datetime(2026, 12, 25, tzinfo=DK)
+    p = _parse_price(_price_row(start, 114.05))
+    # 114.05 + 8.75 + 25.0 øre, not the rounded totalPrice
+    assert p.total == 1.478 and p.spot == 1.1405 and p.fees == 0.3375
+    assert p.start == dt_util.as_utc(start) and not p.is_forecast
+    assert _parse_price(_price_row(start, 1.0, "Low")).is_forecast
+
+
+async def _setup(hass, options=None):
+    from unittest.mock import patch
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="1",
+        data={"customer_id": "1", "refresh_token": "x", "username": "u"},
+        options=options or {},
+    )
+    entry.add_to_hass(hass)
+    with patch(
+        "custom_components.energi_fyn.EnergiFynClient", return_value=_fake_client([])
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return entry
+
+
+async def test_price_sensor(
+    recorder_mock, enable_custom_integrations, hass: HomeAssistant
+):
+    from homeassistant.helpers import entity_registry as er
+
+    entry = await _setup(hass)
+    reg = er.async_get(hass)
+    ent = next(
+        e
+        for e in er.async_entries_for_config_entry(reg, entry.entry_id)
+        if e.unique_id == "1_3_9_price"
+    )
+    state = hass.states.get(ent.entity_id)
+    hour = dt_util.now(DK).hour
+    assert float(state.state) == round((100.0 + hour + 33.75) / 100, 4)
+    assert state.attributes["unit_of_measurement"] == "DKK/kWh"
+    assert len(state.attributes["today"]) == 24
+    assert len(state.attributes["tomorrow"]) == 24
+    assert len(state.attributes["forecast"]) == 24
+    assert state.attributes["tomorrow_available"] is True
+    assert state.attributes["today_min"] == 1.3375
+
+
+async def test_device_cost_sensor(
+    recorder_mock, enable_custom_integrations, hass: HomeAssistant
+):
+    from homeassistant.helpers import entity_registry as er
+
+    plug = "sensor.plug_energy"
+    hass.states.async_set(plug, "1000", {"unit_of_measurement": "Wh"})
+    entry = await _setup(hass, {"cost_entities": [plug]})
+    reg = er.async_get(hass)
+    ent = next(
+        e
+        for e in er.async_entries_for_config_entry(reg, entry.entry_id)
+        if "_cost_" in e.unique_id
+    )
+    price = round((100.0 + dt_util.now(DK).hour + 33.75) / 100, 4)
+
+    assert float(hass.states.get(ent.entity_id).state) == 0.0  # baseline only
+    hass.states.async_set(plug, "1500", {"unit_of_measurement": "Wh"})
+    await hass.async_block_till_done()
+    cost = hass.states.get(ent.entity_id)
+    assert float(cost.state) == round(0.5 * price, 4)
+    assert cost.attributes["device_class"] == "monetary"
+    assert cost.attributes["state_class"] == "total"
+
+    # unavailable is ignored, a reset counts from zero
+    hass.states.async_set(plug, "unavailable")
+    await hass.async_block_till_done()
+    hass.states.async_set(plug, "200", {"unit_of_measurement": "Wh"})
+    await hass.async_block_till_done()
+    assert float(hass.states.get(ent.entity_id).state) == round(0.7 * price, 4)
+
+    # deselecting the source reloads the entry and removes its cost sensor
+    from unittest.mock import patch
+
+    with patch(
+        "custom_components.energi_fyn.EnergiFynClient", return_value=_fake_client([])
+    ):
+        hass.config_entries.async_update_entry(entry, options={"cost_entities": []})
+        await hass.async_block_till_done()
+    assert reg.async_get(ent.entity_id) is None

@@ -36,11 +36,28 @@ consumption, current electricity product and its price.
 
 Disabled by default (enable them if you want them): home area, residents, heating, electric cars.
 
+### Electricity price
+
+**Electricity price** (DKK/kWh) is your price right now for your own agreement, the same number
+the app shows: spot price plus fees and tariffs, VAT included. It changes on the hour. The
+attributes have the parts (`spot`, `fees`), the `level` (Low/Mid/High), today's min/max/average,
+and the hours as lists: `today`, `tomorrow` (published around 13:00) and `forecast`, which runs
+up to a week ahead with a `confidence` per hour. The lists are not saved to history.
+
+### Cost of a smart plug or other device
+
+Under **Settings → Devices & services → Energi Fyn → Configure**, pick energy sensors (kWh or
+Wh), for example a smart plug's total energy. Each one gets an **Electricity cost** sensor
+(DKK) on the same device. Every time the plug reports more energy, that amount is multiplied
+by the price of the current hour and added on. The sensor counts from when you add it and
+handles the plug's counter resetting.
+
 Not imported on purpose: the account address, contacts (contain CPR numbers) and broadband status.
 
 ## Limitations
 
-- Energi Fyn publishes data about a day late. Nothing here is live, and today is never shown.
+- Energi Fyn publishes consumption about a day late. Consumption is never live and today is
+  never shown. The price sensor and device cost sensors are live.
 - Hourly data is imported as history, so the Energy dashboard fills in after each poll
   (every 3 h), not in real time.
 - On the autumn DST change the API omits one hour; that hour is simply absent.
