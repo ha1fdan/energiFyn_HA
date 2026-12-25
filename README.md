@@ -59,6 +59,8 @@ Wh), for example a smart plug's total energy. Each one gets two things:
 - **An Electricity cost sensor** (DKK) on the same device: the total so far. It is the cost
   history above plus what the device has used since the last priced hour, at the current
   hour's price, so it moves live and always agrees with the history.
+- **An Electricity cost this month sensor** (DKK): the same, counted from local midnight on
+  the 1st. It starts again at 0 each month.
 
 Home Assistant's Energy dashboard only shows cost for the grid connection, not per device.
 

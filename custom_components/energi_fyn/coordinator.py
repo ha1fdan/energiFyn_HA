@@ -117,6 +117,22 @@ def price_at(prices: list[PricePoint], when: datetime) -> PricePoint | None:
     return None
 
 
+@dataclass(frozen=True)
+class DeviceCost:
+    """What one priced energy sensor has cost, up to the last priced hour."""
+
+    total: float  # DKK, since its history starts
+    month: float  # DKK, since the start of `month_start`'s month
+    month_start: datetime  # aware, local midnight on the 1st
+    until: datetime  # end of the last priced hour
+    kwh_then: float | None  # the sensor's reading at `until`, in kWh
+
+
+def month_start_local(when: datetime) -> datetime:
+    """Local midnight on the 1st of the month containing `when`."""
+    return when.astimezone(DK).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
 @dataclass
 class MeterData:
     """Everything published for one meter. Missing values stay None."""
@@ -195,9 +211,8 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         )
         self._price_history: dict[datetime, float] = {}
         self._past_price_days_tried: set[date] = set()
-        # Per priced energy sensor: (DKK so far, end of the last priced hour,
-        # the sensor's reading in kWh at that point).
-        self.device_costs: dict[str, tuple[float, datetime, float | None]] = {}
+        # Per priced energy sensor (entity id): what it has cost so far.
+        self.device_costs: dict[str, DeviceCost] = {}
 
     async def _async_setup(self) -> None:
         stored = await self._price_store.async_load() or {}
@@ -648,12 +663,20 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
                 cost = max(kwh, 0.0) * price if price is not None else 0.0
                 base += cost
                 rows.append(StatisticData(start=hour, state=cost, sum=base))
-            state = self.hass.states.get(source)
-            self.device_costs[source] = (
-                base,
-                rows[-1]["start"] + timedelta(hours=1),
-                source_rows[-1].get("state") if source_rows else None,
+            month_start = month_start_local(now)
+            if hours[0][0] <= month_start:
+                month = sum(r["state"] for r in rows if r["start"] >= month_start)
+            else:
+                # Hours before this window were stored by earlier polls.
+                month = base - await self._sum_before(stat_id, month_start)
+            self.device_costs[source] = DeviceCost(
+                total=base,
+                month=month,
+                month_start=month_start,
+                until=rows[-1]["start"] + timedelta(hours=1),
+                kwh_then=source_rows[-1].get("state") if source_rows else None,
             )
+            state = self.hass.states.get(source)
             async_add_external_statistics(
                 self.hass,
                 StatisticMetaData(

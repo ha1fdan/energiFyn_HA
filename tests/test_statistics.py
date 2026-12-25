@@ -362,7 +362,7 @@ async def test_device_cost_sensor(
     ent = next(
         e
         for e in er.async_entries_for_config_entry(reg, entry.entry_id)
-        if "_cost_" in e.unique_id
+        if "_cost_" in e.unique_id and "_cost_month_" not in e.unique_id
     )
 
     def price(hour: datetime) -> float:
@@ -384,6 +384,14 @@ async def test_device_cost_sensor(
         if r["change"]
     )
     now_price = price(dt_util.utcnow())
+    month_ent = next(
+        e
+        for e in er.async_entries_for_config_entry(reg, entry.entry_id)
+        if "_cost_month_" in e.unique_id
+    )
+    assert month_ent.translation_key == "device_cost_month"
+    month_state = hass.states.get(month_ent.entity_id)
+    assert month_state.attributes["month"] == dt_util.now(DK).strftime("%Y-%m")
     cost = hass.states.get(ent.entity_id)
     assert history > 0
     assert float(cost.state) == pytest.approx(history, abs=1e-4)
@@ -418,6 +426,7 @@ async def test_device_cost_sensor(
         hass.config_entries.async_update_entry(entry, options={"cost_entities": []})
         await hass.async_block_till_done()
     assert reg.async_get(ent.entity_id) is None
+    assert reg.async_get(month_ent.entity_id) is None
 
 
 async def test_device_cost_sensor_joins_plug_device(
@@ -443,7 +452,7 @@ async def test_device_cost_sensor_joins_plug_device(
     cost = next(
         e
         for e in er.async_entries_for_config_entry(reg, entry.entry_id)
-        if "_cost_" in e.unique_id
+        if "_cost_" in e.unique_id and "_cost_month_" not in e.unique_id
     )
     assert cost.device_id == device.id
     assert hass.states.get(cost.entity_id).name == "Rack plug Electricity cost"
@@ -517,5 +526,19 @@ async def test_device_cost_statistics_backfill(
     )
     assert expected > 0
     assert stats[sid][-1]["sum"] == pytest.approx(expected)
+
+    # this month = the cost of the hours since local midnight on the 1st
+    from custom_components.energi_fyn.coordinator import month_start_local
+
+    month_start = month_start_local(dt_util.utcnow())
+    priced = coord.device_costs[plug]
+    assert priced.total == pytest.approx(expected)
+    assert priced.month == pytest.approx(
+        sum(
+            r["change"]
+            for r in stats[sid]
+            if dt_util.utc_from_timestamp(r["start"]) >= month_start
+        )
+    )
     # yesterday's prices came from the price API's past-day answer
     assert any(not c.kwargs.get("forecast", True) for c in client.prices.call_args_list)

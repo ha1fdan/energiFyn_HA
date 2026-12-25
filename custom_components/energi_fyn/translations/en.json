@@ -101,6 +101,9 @@
       },
       "device_cost": {
         "name": "Electricity cost"
+      },
+      "device_cost_month": {
+        "name": "Electricity cost this month"
       }
     }
   },

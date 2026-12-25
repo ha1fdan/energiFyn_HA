@@ -44,6 +44,7 @@ from .coordinator import (
     Meter,
     MeterData,
     PricePoint,
+    month_start_local,
     price_at,
 )
 
@@ -213,12 +214,17 @@ async def async_setup_entry(
     sources: list[str] = entry.options.get(CONF_COST_ENTITIES, [])
     if coordinator.meters:
         entities += [
-            DeviceCostSensor(hass, coordinator, coordinator.meters[0], source)
+            DeviceCostSensor(hass, coordinator, coordinator.meters[0], source, month)
             for source in sources
+            for month in (False, True)
         ]
     # Drop cost sensors for sources the user has since deselected.
     reg = er.async_get(hass)
-    keep = {_cost_unique_id(coordinator, s) for s in sources}
+    keep = {
+        _cost_unique_id(coordinator, s, month)
+        for s in sources
+        for month in (False, True)
+    }
     for ent in er.async_entries_for_config_entry(reg, entry.entry_id):
         if ent.unique_id.startswith(_cost_unique_id(coordinator, "")) and (
             ent.unique_id not in keep
@@ -351,12 +357,14 @@ class EnergiFynPriceSensor(CoordinatorEntity[EnergiFynCoordinator], SensorEntity
         }
 
 
-def _cost_unique_id(coordinator: EnergiFynCoordinator, source: str) -> str:
-    return f"{coordinator.customer_id}_cost_{source}"
+def _cost_unique_id(
+    coordinator: EnergiFynCoordinator, source: str, month: bool = False
+) -> str:
+    return f"{coordinator.customer_id}_cost_{'month_' if month else ''}{source}"
 
 
 class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], SensorEntity):
-    """Total cost of one energy sensor so far, in DKK.
+    """Cost of one energy sensor in DKK: in total, or this calendar month.
 
     The coordinator prices the source's hourly history (see the
     energi_fyn:cost_<entity> statistic); on top of that this adds what the source
@@ -378,18 +386,23 @@ class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], SensorEntity):
         coordinator: EnergiFynCoordinator,
         meter: Meter,
         source: str,
+        month: bool = False,
     ) -> None:
         super().__init__(coordinator)
         self._meter = meter
         self._source = source
-        self._attr_unique_id = _cost_unique_id(coordinator, source)
+        self._month = month
+        self._attr_unique_id = _cost_unique_id(coordinator, source, month)
+        if month:
+            self._attr_translation_key = "device_cost_month"
         # Sit on the source's own device, so the cost shows up next to its energy.
         if device := async_entity_id_to_device(hass, source):
             self.device_entry = device
         else:
             self._attr_has_entity_name = False
             state = hass.states.get(source)
-            self._attr_name = f"{state.name if state else source} cost"
+            suffix = "cost this month" if month else "cost"
+            self._attr_name = f"{state.name if state else source} {suffix}"
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -425,15 +438,21 @@ class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], SensorEntity):
         priced = self.coordinator.device_costs.get(self._source)
         if priced is None:
             return None
-        cost, _until, kwh_then = priced
+        now = dt_util.utcnow()
+        if not self._month:
+            cost = priced.total
+        elif month_start_local(now) > priced.month_start:
+            cost = 0.0  # a new month began since the last poll
+        else:
+            cost = priced.month
         kwh_now = self._source_kwh()
-        if kwh_now is None or kwh_then is None:
-            return round(cost, 2)
-        extra = kwh_now - kwh_then
+        if kwh_now is None or priced.kwh_then is None:
+            return round(cost, 4)
+        extra = kwh_now - priced.kwh_then
         if extra < 0:  # the source's counter was reset since the last priced hour
             extra = kwh_now
         data = self.coordinator.data.get(self._meter.slug)
-        price = price_at(data.prices if data else [], dt_util.utcnow())
+        price = price_at(data.prices if data else [], now)
         if price is not None:
             cost += extra * price.total
         return round(cost, 4)
@@ -441,7 +460,10 @@ class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         priced = self.coordinator.device_costs.get(self._source)
-        return {
+        attrs: dict[str, Any] = {
             "source": self._source,
-            "priced_until": priced[1].astimezone(DK).isoformat() if priced else None,
+            "priced_until": priced.until.astimezone(DK).isoformat() if priced else None,
         }
+        if self._month and priced:
+            attrs["month"] = priced.month_start.strftime("%Y-%m")
+        return attrs
