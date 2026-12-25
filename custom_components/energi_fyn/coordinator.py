@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -23,14 +23,19 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .api import AuthError, EnergiFynClient
 from .const import (
+    CONF_COST_ENTITIES,
     CONF_CUSTOMER_ID,
+    DEVICE_COST_BACKFILL_DAYS,
     DOMAIN,
     INITIAL_BACKFILL_DAYS,
+    PRICE_HISTORY_DAYS,
+    REVISION_DAYS,
     UPDATE_INTERVAL,
 )
 
@@ -184,8 +189,18 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         self.meters: list[Meter] = []
         # Options the sensors were built with; a token save must not trigger a reload.
         self.options = dict(entry.options)
+        # Published hourly prices (UTC hour start -> DKK/kWh), kept across restarts.
+        self._price_store: Store[dict] = Store(
+            hass, 1, f"{DOMAIN}.{entry.entry_id}.prices"
+        )
+        self._price_history: dict[datetime, float] = {}
+        self._past_price_days_tried: set[date] = set()
 
     async def _async_setup(self) -> None:
+        stored = await self._price_store.async_load() or {}
+        self._price_history = {
+            datetime.fromisoformat(k): v for k, v in stored.get("hours", {}).items()
+        }
         try:
             estates = await self.client.estates(self.customer_id)
         except AuthError as err:
@@ -212,10 +227,15 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
                 e["estateId"]: e for e in await self.client.estates(self.customer_id)
             }
             products = await self.client.products(self.customer_id)
-            return {
+            result = {
                 m.slug: await self._update_meter(m, estates.get(m.estate_id), products)
                 for m in self.meters
             }
+            if self.meters:
+                meter = self.meters[0]
+                await self._remember_prices(result[meter.slug].prices)
+                await self._import_device_costs(meter)
+            return result
         except AuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except aiohttp.ClientError as err:
@@ -370,9 +390,13 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         )
         today = datetime.now(DK).replace(hour=0, minute=0, second=0, microsecond=0)
         if last.get(kwh_id):
-            # Re-import the last stored day too: Energi Fyn revises estimated hours.
-            first_day = datetime.fromtimestamp(last[kwh_id][0]["start"], DK).replace(
-                hour=0, minute=0, second=0, microsecond=0
+            # Re-import recent days too: Energi Fyn publishes a day with estimated
+            # hours and a provisional price, and corrects both days later.
+            first_day = min(
+                datetime.fromtimestamp(last[kwh_id][0]["start"], DK).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                ),
+                today - timedelta(days=REVISION_DAYS),
             )
         else:
             first_day = today - timedelta(days=INITIAL_BACKFILL_DAYS)
@@ -465,7 +489,7 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         stats = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period,
             self.hass,
-            start - timedelta(days=2),
+            start - timedelta(days=30),
             start,
             {statistic_id},
             "hour",
@@ -476,3 +500,152 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         return (
             float(rows[-1]["sum"]) if rows and rows[-1].get("sum") is not None else 0.0
         )
+
+    # ---- device cost history ---------------------------------------------
+
+    async def _remember_prices(self, prices: list[PricePoint]) -> None:
+        """Keep published (not forecast) prices, to price device usage later."""
+        changed = False
+        for p in prices:
+            if not p.is_forecast and self._price_history.get(p.start) != p.total:
+                self._price_history[p.start] = p.total
+                changed = True
+        cutoff = dt_util.utcnow() - timedelta(days=PRICE_HISTORY_DAYS)
+        for hour in [h for h in self._price_history if h < cutoff]:
+            del self._price_history[hour]
+            changed = True
+        if changed:
+            await self._price_store.async_save(
+                {"hours": {h.isoformat(): v for h, v in self._price_history.items()}}
+            )
+
+    async def _fill_past_prices(self, meter: Meter, hours: list[datetime]) -> None:
+        """Ask the price API for past days we have no price for (once per day)."""
+        today = datetime.now(DK).date()
+        days = sorted(
+            {h.astimezone(DK).date() for h in hours if h not in self._price_history}
+        )
+        fetched: list[PricePoint] = []
+        for day in days:
+            if day >= today or day in self._past_price_days_tried:
+                continue
+            self._past_price_days_tried.add(day)
+            try:
+                rows = await self.client.prices(
+                    self.customer_id,
+                    meter.estate_id,
+                    meter.api_id.split("-", 1)[1],
+                    datetime.combine(day, datetime.min.time()),
+                    forecast=False,
+                )
+            except aiohttp.ClientResponseError as err:
+                _LOGGER.debug("No past prices for %s: %s", day, err)
+                continue
+            fetched += [
+                p
+                for p in map(_parse_price, rows)
+                if p and not p.is_forecast and p.start.astimezone(DK).date() == day
+            ]
+        if fetched:
+            await self._remember_prices(fetched)
+
+    async def _billed_prices(
+        self, meter: Meter, start: datetime, end: datetime
+    ) -> dict[datetime, float]:
+        """Hourly DKK/kWh from what Energi Fyn billed (cost / kWh), for hours the
+        price API can't answer. A day where every hour has the same price is still
+        provisional (only part of the price), so it is left out."""
+        kwh_id = f"{DOMAIN}:{meter.slug}_consumption"
+        cost_id = f"{DOMAIN}:{meter.slug}_cost"
+        stats = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            start,
+            end,
+            {kwh_id, cost_id},
+            "hour",
+            None,
+            {"change"},
+        )
+        cost = {r["start"]: r.get("change") for r in stats.get(cost_id, [])}
+        by_day: dict[date, dict[datetime, float]] = {}
+        for r in stats.get(kwh_id, []):
+            kwh, c = r.get("change"), cost.get(r["start"])
+            if not kwh or c is None:
+                continue
+            hour = dt_util.utc_from_timestamp(r["start"])
+            by_day.setdefault(hour.astimezone(DK).date(), {})[hour] = c / kwh
+        prices: dict[datetime, float] = {}
+        for day_prices in by_day.values():
+            if (
+                len(day_prices) > 1
+                and len({round(v, 3) for v in day_prices.values()}) == 1
+            ):
+                continue
+            prices.update(day_prices)
+        return prices
+
+    async def _import_device_costs(self, meter: Meter) -> None:
+        """Hourly DKK statistics for each chosen energy sensor: its hourly kWh from
+        Home Assistant's statistics x that hour's price. Recent days are redone on
+        every poll so hours priced late are filled in."""
+        recorder = get_instance(self.hass)
+        now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        for source in self.options.get(CONF_COST_ENTITIES, []):
+            stat_id = device_cost_statistic_id(source)
+            last = await recorder.async_add_executor_job(
+                get_last_statistics, self.hass, 1, stat_id, True, {"start"}
+            )
+            window = now - timedelta(days=REVISION_DAYS)
+            if last.get(stat_id):
+                start = min(
+                    dt_util.utc_from_timestamp(last[stat_id][0]["start"]), window
+                )
+            else:
+                start = now - timedelta(days=DEVICE_COST_BACKFILL_DAYS)
+            stats = await recorder.async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                start,
+                now,
+                {source},
+                "hour",
+                {"energy": "kWh"},
+                {"change"},
+            )
+            hours = [
+                (dt_util.utc_from_timestamp(r["start"]), r["change"])
+                for r in stats.get(source, [])
+                if r.get("change") is not None
+            ]
+            if not hours:
+                continue
+            await self._fill_past_prices(meter, [h for h, _ in hours])
+            billed = await self._billed_prices(meter, hours[0][0], now)
+
+            base = await self._sum_before(stat_id, hours[0][0])
+            rows: list[StatisticData] = []
+            for hour, kwh in hours:
+                price = self._price_history.get(hour, billed.get(hour))
+                cost = max(kwh, 0.0) * price if price is not None else 0.0
+                base += cost
+                rows.append(StatisticData(start=hour, state=cost, sum=base))
+            state = self.hass.states.get(source)
+            async_add_external_statistics(
+                self.hass,
+                StatisticMetaData(
+                    mean_type=StatisticMeanType.NONE,
+                    has_sum=True,
+                    name=f"{state.name if state else source} cost",
+                    source=DOMAIN,
+                    statistic_id=stat_id,
+                    unit_class=None,
+                    unit_of_measurement="DKK",
+                ),
+                rows,
+            )
+
+
+def device_cost_statistic_id(source: str) -> str:
+    """energi_fyn:cost_<source entity id>, e.g. energi_fyn:cost_sensor_plug_energy."""
+    return f"{DOMAIN}:cost_{re.sub(r'[^a-z0-9]+', '_', source.lower())}"

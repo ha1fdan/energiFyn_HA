@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
+import pytest
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.core import HomeAssistant
@@ -355,3 +356,104 @@ async def test_device_cost_sensor(
         hass.config_entries.async_update_entry(entry, options={"cost_entities": []})
         await hass.async_block_till_done()
     assert reg.async_get(ent.entity_id) is None
+
+
+async def test_device_cost_sensor_joins_plug_device(
+    recorder_mock, enable_custom_integrations, hass: HomeAssistant
+):
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    plug_entry = MockConfigEntry(domain="esphome")
+    plug_entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=plug_entry.entry_id,
+        identifiers={("esphome", "plug")},
+        name="Rack plug",
+    )
+    reg = er.async_get(hass)
+    plug = reg.async_get_or_create(
+        "sensor", "esphome", "plug_energy", device_id=device.id
+    ).entity_id
+    hass.states.async_set(plug, "1.0", {"unit_of_measurement": "kWh"})
+
+    entry = await _setup(hass, {"cost_entities": [plug]})
+    cost = next(
+        e
+        for e in er.async_entries_for_config_entry(reg, entry.entry_id)
+        if "_cost_" in e.unique_id
+    )
+    assert cost.device_id == device.id
+    assert hass.states.get(cost.entity_id).name == "Rack plug Electricity cost"
+
+
+async def test_device_cost_statistics_backfill(
+    recorder_mock, enable_custom_integrations, hass: HomeAssistant
+):
+    """A plug's past hourly kWh is priced hour by hour and imported as DKK."""
+    from homeassistant.components.recorder.models import (
+        StatisticData,
+        StatisticMeanType,
+        StatisticMetaData,
+    )
+    from homeassistant.components.recorder.statistics import async_import_statistics
+
+    plug = "sensor.plug_energy"
+    now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    hours = [now - timedelta(hours=h) for h in range(48, 0, -1)]
+    async_import_statistics(
+        hass,
+        StatisticMetaData(
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name="Plug energy",
+            source="recorder",
+            statistic_id=plug,
+            unit_class="energy",
+            unit_of_measurement="Wh",
+        ),
+        [
+            StatisticData(start=h, state=100.0 * (i + 1), sum=100.0 * (i + 1))
+            for i, h in enumerate(hours)
+        ],
+    )
+    await async_wait_recording_done(hass)
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"customer_id": "1", "refresh_token": "x", "username": "u"},
+        options={"cost_entities": [plug]},
+    )
+    entry.add_to_hass(hass)
+    client = _fake_client([])
+    coord = EnergiFynCoordinator(hass, entry, client)
+    await coord._async_setup()
+
+    for _ in range(2):  # a second poll must not double count
+        await coord._async_update_data()
+        await async_wait_recording_done(hass)
+
+    sid = f"{DOMAIN}:cost_sensor_plug_energy"
+    stats = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        hours[0],
+        None,
+        {sid, plug},
+        "hour",
+        {"energy": "kWh"},
+        {"change", "sum"},
+    )
+
+    def price(hour: datetime) -> float:  # matches _prices: spot 100 + local hour
+        return round((100.0 + hour.astimezone(DK).hour + 33.75) / 100, 4)
+
+    expected = sum(
+        r["change"] * price(dt_util.utc_from_timestamp(r["start"]))
+        for r in stats[plug]
+        if r["change"]
+    )
+    assert expected > 0
+    assert stats[sid][-1]["sum"] == pytest.approx(expected)
+    # yesterday's prices came from the price API's past-day answer
+    assert any(not c.kwargs.get("forecast", True) for c in client.prices.call_args_list)

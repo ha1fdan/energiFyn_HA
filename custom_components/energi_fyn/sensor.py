@@ -25,7 +25,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
-from homeassistant.helpers.device import async_device_info_to_link_from_entity
+from homeassistant.helpers.device import async_entity_id_to_device
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import (
@@ -384,8 +384,8 @@ class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], RestoreSensor):
         self._cost = 0.0
         self._last_kwh: float | None = None
         # Sit on the plug's own device, so the cost shows up next to its energy.
-        if device := async_device_info_to_link_from_entity(hass, source):
-            self._attr_device_info = device
+        if device := async_entity_id_to_device(hass, source):
+            self.device_entry = device
         else:
             self._attr_has_entity_name = False
             state = hass.states.get(source)

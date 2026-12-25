@@ -47,10 +47,19 @@ up to a week ahead with a `confidence` per hour. The lists are not saved to hist
 ### Cost of a smart plug or other device
 
 Under **Settings → Devices & services → Energi Fyn → Configure**, pick energy sensors (kWh or
-Wh), for example a smart plug's total energy. Each one gets an **Electricity cost** sensor
-(DKK) on the same device. Every time the plug reports more energy, that amount is multiplied
-by the price of the current hour and added on. The sensor counts from when you add it and
-handles the plug's counter resetting.
+Wh), for example a smart plug's total energy. Each one gets two things:
+
+- **A cost history in DKK** (statistic `energi_fyn:cost_<entity id>`, named "… cost"): the
+  device's hourly kWh from Home Assistant's own history x Energi Fyn's price for that hour. It
+  is filled in back to when the device has history (up to 30 days) and kept up to date on every
+  poll. Show it per day, week or month with a **Statistics graph** or **Statistic** card.
+  Hours are priced with the published hourly price; for older hours the integration asks
+  Energi Fyn for that day, or falls back to the price you were billed once that day is
+  final. Recent days are redone on each poll, so late prices fill in by themselves.
+- **An Electricity cost sensor** (DKK) on the same device, which counts live from when you
+  add it: every time the device reports more energy, that amount x the current hour's price.
+
+Home Assistant's Energy dashboard only shows cost for the grid connection, not per device.
 
 Not imported on purpose: the account address, contacts (contain CPR numbers) and broadband status.
 
