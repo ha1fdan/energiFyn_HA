@@ -316,36 +316,98 @@ async def test_price_sensor(
     assert state.attributes["today_min"] == 1.3375
 
 
+def _import_plug_stats(hass, plug: str, hours: int = 3, step_wh: float = 100.0):
+    """Hourly history for a plug counting `step_wh` per hour, ending last hour."""
+    from homeassistant.components.recorder.models import (
+        StatisticData,
+        StatisticMeanType,
+        StatisticMetaData,
+    )
+    from homeassistant.components.recorder.statistics import async_import_statistics
+
+    now = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+    starts = [now - timedelta(hours=h) for h in range(hours, 0, -1)]
+    async_import_statistics(
+        hass,
+        StatisticMetaData(
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name="Plug energy",
+            source="recorder",
+            statistic_id=plug,
+            unit_class="energy",
+            unit_of_measurement="Wh",
+        ),
+        [
+            StatisticData(start=h, state=step_wh * (i + 1), sum=step_wh * (i + 1))
+            for i, h in enumerate(starts)
+        ],
+    )
+    return starts
+
+
 async def test_device_cost_sensor(
     recorder_mock, enable_custom_integrations, hass: HomeAssistant
 ):
+    """The sensor is the priced history plus what was used since, at today's price."""
     from homeassistant.helpers import entity_registry as er
 
     plug = "sensor.plug_energy"
-    hass.states.async_set(plug, "1000", {"unit_of_measurement": "Wh"})
+    starts = _import_plug_stats(hass, plug)  # 100 Wh per hour, reading 300 Wh
+    await async_wait_recording_done(hass)
+    hass.states.async_set(plug, "300", {"unit_of_measurement": "Wh"})
     entry = await _setup(hass, {"cost_entities": [plug]})
+    await async_wait_recording_done(hass)
     reg = er.async_get(hass)
     ent = next(
         e
         for e in er.async_entries_for_config_entry(reg, entry.entry_id)
         if "_cost_" in e.unique_id
     )
-    price = round((100.0 + dt_util.now(DK).hour + 33.75) / 100, 4)
 
-    assert float(hass.states.get(ent.entity_id).state) == 0.0  # baseline only
-    hass.states.async_set(plug, "1500", {"unit_of_measurement": "Wh"})
-    await hass.async_block_till_done()
+    def price(hour: datetime) -> float:
+        return round((100.0 + hour.astimezone(DK).hour + 33.75) / 100, 4)
+
+    stats = await get_instance(hass).async_add_executor_job(
+        statistics_during_period,
+        hass,
+        starts[0],
+        None,
+        {plug},
+        "hour",
+        {"energy": "kWh"},
+        {"change"},
+    )
+    history = sum(
+        r["change"] * price(dt_util.utc_from_timestamp(r["start"]))
+        for r in stats[plug]
+        if r["change"]
+    )
+    now_price = price(dt_util.utcnow())
     cost = hass.states.get(ent.entity_id)
-    assert float(cost.state) == round(0.5 * price, 4)
+    assert history > 0
+    assert float(cost.state) == pytest.approx(history, abs=1e-4)
     assert cost.attributes["device_class"] == "monetary"
-    assert cost.attributes["state_class"] == "total"
+    assert "state_class" not in cost.attributes
 
-    # unavailable is ignored, a reset counts from zero
+    # 0.2 kWh more since the last priced hour, at this hour's price
+    hass.states.async_set(plug, "500", {"unit_of_measurement": "Wh"})
+    await hass.async_block_till_done()
+    assert float(hass.states.get(ent.entity_id).state) == pytest.approx(
+        history + 0.2 * now_price, abs=1e-4
+    )
+
+    # unavailable keeps the priced history; a reset counts from zero
     hass.states.async_set(plug, "unavailable")
     await hass.async_block_till_done()
-    hass.states.async_set(plug, "200", {"unit_of_measurement": "Wh"})
+    assert float(hass.states.get(ent.entity_id).state) == pytest.approx(
+        history, abs=0.01
+    )
+    hass.states.async_set(plug, "100", {"unit_of_measurement": "Wh"})
     await hass.async_block_till_done()
-    assert float(hass.states.get(ent.entity_id).state) == round(0.7 * price, 4)
+    assert float(hass.states.get(ent.entity_id).state) == pytest.approx(
+        history + 0.1 * now_price, abs=1e-4
+    )
 
     # deselecting the source reloads the entry and removes its cost sensor
     from unittest.mock import patch

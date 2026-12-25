@@ -56,8 +56,9 @@ Wh), for example a smart plug's total energy. Each one gets two things:
   Hours are priced with the published hourly price; for older hours the integration asks
   Energi Fyn for that day, or falls back to the price you were billed once that day is
   final. Recent days are redone on each poll, so late prices fill in by themselves.
-- **An Electricity cost sensor** (DKK) on the same device, which counts live from when you
-  add it: every time the device reports more energy, that amount x the current hour's price.
+- **An Electricity cost sensor** (DKK) on the same device: the total so far. It is the cost
+  history above plus what the device has used since the last priced hour, at the current
+  hour's price, so it moves live and always agrees with the history.
 
 Home Assistant's Energy dashboard only shows cost for the grid connection, not per device.
 

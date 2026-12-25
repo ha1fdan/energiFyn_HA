@@ -8,7 +8,6 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
-    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
@@ -356,19 +355,22 @@ def _cost_unique_id(coordinator: EnergiFynCoordinator, source: str) -> str:
     return f"{coordinator.customer_id}_cost_{source}"
 
 
-class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], RestoreSensor):
-    """Running cost of one energy sensor: each increase x the price of that hour.
+class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], SensorEntity):
+    """Total cost of one energy sensor so far, in DKK.
 
-    The price is read when the energy reading changes, so a plug that reports every
-    few seconds or minutes is priced accurately across hour boundaries.
+    The coordinator prices the source's hourly history (see the
+    energi_fyn:cost_<entity> statistic); on top of that this adds what the source
+    has counted since the last priced hour, at the current hour's price. The next
+    poll re-prices those hours exactly, so the value can move by a few øre.
     """
 
     _attr_has_entity_name = True
     _attr_translation_key = "device_cost"
     _attr_device_class = SensorDeviceClass.MONETARY
-    _attr_state_class = SensorStateClass.TOTAL
     _attr_native_unit_of_measurement = "DKK"
     _attr_suggested_display_precision = 2
+    # No state_class: the hourly history is the energi_fyn:cost_<entity> statistic.
+    # Long-term statistics of this state would count re-pricing as spending.
 
     def __init__(
         self,
@@ -381,9 +383,7 @@ class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], RestoreSensor):
         self._meter = meter
         self._source = source
         self._attr_unique_id = _cost_unique_id(coordinator, source)
-        self._cost = 0.0
-        self._last_kwh: float | None = None
-        # Sit on the plug's own device, so the cost shows up next to its energy.
+        # Sit on the source's own device, so the cost shows up next to its energy.
         if device := async_entity_id_to_device(hass, source):
             self.device_entry = device
         else:
@@ -393,65 +393,55 @@ class DeviceCostSensor(CoordinatorEntity[EnergiFynCoordinator], RestoreSensor):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        last = await self.async_get_last_sensor_data()
-        if last and last.native_value is not None:
-            self._cost = float(last.native_value)
-        last_state = await self.async_get_last_state()
-        if last_state and last_state.attributes.get("source_kwh") is not None:
-            self._last_kwh = float(last_state.attributes["source_kwh"])
-
         self.async_on_remove(
             async_track_state_change_event(
                 self.hass, [self._source], self._source_changed
             )
         )
-        # Catch up on what the source counted while Home Assistant was down.
-        if (state := self.hass.states.get(self._source)) is not None:
-            self._account(state.state, state.attributes.get(ATTR_UNIT_OF_MEASUREMENT))
 
     @callback
-    def _source_changed(self, event: Event[EventStateChangedData]) -> None:
-        new = event.data["new_state"]
-        if new is None:
-            return
-        if self._account(new.state, new.attributes.get(ATTR_UNIT_OF_MEASUREMENT)):
-            self.async_write_ha_state()
+    def _source_changed(self, _event: Event[EventStateChangedData]) -> None:
+        self.async_write_ha_state()
 
-    def _account(self, value: str, unit: str | None) -> bool:
-        """Add the cost of the energy counted since the last reading."""
-        if value in (STATE_UNKNOWN, STATE_UNAVAILABLE, None):
-            return False
+    def _source_kwh(self) -> float | None:
+        state = self.hass.states.get(self._source)
+        if state is None or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            return None
         try:
-            kwh = EnergyConverter.convert(
-                float(value), unit or UnitOfEnergy.KILO_WATT_HOUR, _KWH
+            return EnergyConverter.convert(
+                float(state.state),
+                state.attributes.get(ATTR_UNIT_OF_MEASUREMENT) or _KWH,
+                _KWH,
             )
         except (ValueError, TypeError, KeyError):
-            return False
-        previous, self._last_kwh = self._last_kwh, kwh
-        if previous is None:
-            return True  # first reading is the baseline
-        delta = kwh - previous
-        if delta < 0:
-            # The source was reset (total_increasing): count from zero.
-            delta = kwh
-        if delta == 0:
-            return False
-        data = self.coordinator.data.get(self._meter.slug)
-        price = price_at(data.prices if data else [], dt_util.utcnow())
-        if price is None:
-            # No price for this hour: skip rather than invent one.
-            return True
-        self._cost += delta * price.total
-        return True
+            return None
 
     @property
     def available(self) -> bool:
-        return True
+        return self._source in self.coordinator.device_costs
 
     @property
-    def native_value(self) -> float:
-        return round(self._cost, 4)
+    def native_value(self) -> float | None:
+        priced = self.coordinator.device_costs.get(self._source)
+        if priced is None:
+            return None
+        cost, _until, kwh_then = priced
+        kwh_now = self._source_kwh()
+        if kwh_now is None or kwh_then is None:
+            return round(cost, 2)
+        extra = kwh_now - kwh_then
+        if extra < 0:  # the source's counter was reset since the last priced hour
+            extra = kwh_now
+        data = self.coordinator.data.get(self._meter.slug)
+        price = price_at(data.prices if data else [], dt_util.utcnow())
+        if price is not None:
+            cost += extra * price.total
+        return round(cost, 4)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"source": self._source, "source_kwh": self._last_kwh}
+        priced = self.coordinator.device_costs.get(self._source)
+        return {
+            "source": self._source,
+            "priced_until": priced[1].astimezone(DK).isoformat() if priced else None,
+        }

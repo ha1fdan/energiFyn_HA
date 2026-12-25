@@ -195,6 +195,9 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
         )
         self._price_history: dict[datetime, float] = {}
         self._past_price_days_tried: set[date] = set()
+        # Per priced energy sensor: (DKK so far, end of the last priced hour,
+        # the sensor's reading in kWh at that point).
+        self.device_costs: dict[str, tuple[float, datetime, float | None]] = {}
 
     async def _async_setup(self) -> None:
         stored = await self._price_store.async_load() or {}
@@ -611,8 +614,11 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
                 {source},
                 "hour",
                 {"energy": "kWh"},
-                {"change"},
+                {"change", "state"},
             )
+            source_rows = [
+                r for r in stats.get(source, []) if r.get("change") is not None
+            ]
             hours = [
                 (dt_util.utc_from_timestamp(r["start"]), r["change"])
                 for r in stats.get(source, [])
@@ -643,6 +649,11 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
                 base += cost
                 rows.append(StatisticData(start=hour, state=cost, sum=base))
             state = self.hass.states.get(source)
+            self.device_costs[source] = (
+                base,
+                rows[-1]["start"] + timedelta(hours=1),
+                source_rows[-1].get("state") if source_rows else None,
+            )
             async_add_external_statistics(
                 self.hass,
                 StatisticMetaData(
