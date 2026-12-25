@@ -17,6 +17,6 @@ INITIAL_BACKFILL_DAYS = 30
 # so this many recent days are fetched again on every poll.
 REVISION_DAYS = 7
 # Device cost history: how far back to fill when a device is first added.
-DEVICE_COST_BACKFILL_DAYS = 30
+DEVICE_COST_BACKFILL_DAYS = 365
 # Published hourly prices kept on disk, to price device usage after the fact.
-PRICE_HISTORY_DAYS = 90
+PRICE_HISTORY_DAYS = 400

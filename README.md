@@ -51,7 +51,7 @@ Wh), for example a smart plug's total energy. Each one gets two things:
 
 - **A cost history in DKK** (statistic `energi_fyn:cost_<entity id>`, named "… cost"): the
   device's hourly kWh from Home Assistant's own history x Energi Fyn's price for that hour. It
-  is filled in back to when the device has history (up to 30 days) and kept up to date on every
+  is filled in back to when the device has history (up to a year) and kept up to date on every
   poll. Show it per day, week or month with a **Statistics graph** or **Statistic** card.
   Hours are priced with the published hourly price; for older hours the integration asks
   Energi Fyn for that day, or falls back to the price you were billed once that day is

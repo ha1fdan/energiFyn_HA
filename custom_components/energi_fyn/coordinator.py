@@ -623,10 +623,22 @@ class EnergiFynCoordinator(DataUpdateCoordinator[dict[str, MeterData]]):
             await self._fill_past_prices(meter, [h for h, _ in hours])
             billed = await self._billed_prices(meter, hours[0][0], now)
 
+            prices = {
+                h: p
+                for h, _ in hours
+                if (p := self._price_history.get(h, billed.get(h))) is not None
+            }
+            if not last.get(stat_id):
+                # Start the history at the first hour that has a price, rather than
+                # with a run of hours wrongly costing nothing.
+                hours = [(h, kwh) for h, kwh in hours if h >= min(prices, default=now)]
+                if not hours:
+                    continue
+
             base = await self._sum_before(stat_id, hours[0][0])
             rows: list[StatisticData] = []
             for hour, kwh in hours:
-                price = self._price_history.get(hour, billed.get(hour))
+                price = prices.get(hour)
                 cost = max(kwh, 0.0) * price if price is not None else 0.0
                 base += cost
                 rows.append(StatisticData(start=hour, state=cost, sum=base))
